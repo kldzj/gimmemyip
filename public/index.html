@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="See your public IP address, check IPv4 or IPv6, and copy a curl or wget command for your terminal.">
+  <title>What's my IP? · gimmemyip</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="copy" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="13" height="13" rx="2.5"/>
+      <path d="M15.5 5V4.5a2 2 0 0 0-2-2h-9a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2H5"/>
+    </symbol>
+    <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  </svg>
+
+  <header>
+    <div class="brand"><img src="/icon.svg" alt="" width="36" height="36">gimmemyip</div>
+    <div class="tools" data-js hidden>
+      <button id="privacy">
+        <svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/>
+          <circle cx="12" cy="12" r="3"/>
+          <path class="slash" d="M3 3l18 18"/>
+        </svg>
+        <span>Hide IP</span>
+      </button>
+      <button class="square" id="theme" aria-label="Switch to dark mode">
+        <svg class="moon" aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M20.9 13.4a9 9 0 0 1-10.3-10.3A9 9 0 1 0 20.9 13.4Z"/>
+        </svg>
+        <svg class="sun" aria-hidden="true" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="display" aria-labelledby="heading">
+      <div class="sky">
+        <div class="label">
+          <h1 id="heading">Your public IP</h1>
+          <span id="family">IPv{{family}}</span>
+        </div>
+        <p id="address" dir="ltr" data-initial-family="{{family}}">{{address}}</p>
+        <div class="actions" data-js hidden>
+          <button id="copy-ip" class="primary">
+            <svg aria-hidden="true"><use href="#copy"/></svg>
+            <span>Copy IP</span>
+          </button>
+          <button class="square" id="refresh" aria-label="Refresh IP" title="Refresh IP">
+            <svg aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M20.5 10A8.5 8.5 0 0 0 6 6L3.5 9m0 0V3.5m0 5.5H9m-5.5 5A8.5 8.5 0 0 0 18 18l2.5-3m0 0v5.5m0-5.5H15"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="options">
+        <nav aria-label="IP version">
+          <a href="https://{{domain}}/" aria-current="{{auto}}">Auto</a>
+          <a href="https://v4.{{domain}}/" aria-current="{{v4}}">IPv4</a>
+          <a href="https://v6.{{domain}}/" aria-current="{{v6}}">IPv6</a>
+        </nav>
+        <a id="plain" href="/ip">Plain text
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></svg>
+        </a>
+      </div>
+      <p id="lookup" role="status"></p>
+    </section>
+
+    <section class="terminal" aria-labelledby="cli">
+      <div class="terminal-head">
+        <h2 id="cli">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>
+          <span>Command line</span>
+        </h2>
+        <div class="command-options" data-js hidden>
+          <div class="output">
+            <select id="endpoint" aria-label="Command output">
+              <option value="">IP address</option>
+              <option value="/json">IP as JSON</option>
+              <option value="/headers">Headers</option>
+              <option value="/ua">User agent</option>
+              <option value="/port">Source port</option>
+            </select>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </div>
+          <div class="clients" role="radiogroup" aria-label="Command-line tool">
+            <label><input type="radio" name="client" value="curl" checked>curl</label>
+            <label><input type="radio" name="client" value="wget -qO-">wget</label>
+          </div>
+        </div>
+      </div>
+      <div class="command">
+        <div class="snippet">
+          <span aria-hidden="true">$</span>
+          <code><span id="program">curl</span> <span id="url">https://{{selected}}</span></code>
+        </div>
+        <button id="copy-command" class="square" aria-label="Copy command" title="Copy command" data-js hidden>
+          <svg aria-hidden="true"><use href="#copy"/></svg>
+        </button>
+      </div>
+    </section>
+    <p id="feedback" role="status"></p>
+  </main>
+
+  <footer>
+    <p>
+      <svg aria-hidden="true" viewBox="0 0 24 24">
+        <path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5Z"/><path d="m8.5 12 2.5 2.5 5-5"/>
+      </svg>
+      This app doesn’t log your IP.
+    </p>
+    <details>
+      <summary>How it works</summary>
+      <p>Your public IP is the address this site sees when you connect. If you use a VPN or proxy, you may see its address.</p>
+      <p>Auto lets your device choose. Select IPv4 or IPv6 to check that connection separately. If a check fails, your network or the service may be unable to use that version.</p>
+      <p>Plain text shows just the address.<span data-js hidden> Choose curl or wget and an output to copy a command for your terminal.</span></p>
+      <a href="/json"><span>/json</span> Address, IP version and source port</a>
+      <a href="/headers"><span>/headers</span> Header names and selected diagnostic values</a>
+      <a href="/ua"><span>/ua</span> Your browser’s user agent</a>
+      <a href="/port"><span>/port</span> Your source port, which can change with each connection</a>
+    </details>
+  </footer>
+</body>
+</html>

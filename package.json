@@ -1,0 +1,25 @@
+{
+  "name": "gimmemyip",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "A dual-stack IP echo service for browsers and the command line.",
+  "engines": {
+    "node": "^22.18.0 || >=24.2.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "typecheck": "tsc -p . && tsc -p public && tsc -p test",
+    "test": "node --test --experimental-test-isolation=none --test-timeout=5000 test/server.test.js",
+    "test:browser": "node --test --experimental-test-isolation=none --test-timeout=45000 test/browser.test.js"
+  },
+  "dependencies": {
+    "@kldzj/proxy-protocol": "2.0.0-rc.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "axe-core": "4.14.1",
+    "playwright": "1.65.2",
+    "typescript": "7.0.2"
+  }
+}

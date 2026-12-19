@@ -1,0 +1,46 @@
+app = "gimmemyip"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  IP_DOMAIN = "ip.kldzj.dev"
+  # Private IPv4 delivery from Fly Proxy. Keep 8080 off the public ports and
+  # the organization's IPv6 network. Check the peer range on first deploy.
+  PROXY_FROM = "172.16.0.0/12"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 8080
+  auto_start_machines = true
+  auto_stop_machines = "stop"
+  min_machines_running = 0
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+    force_https = true
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "proxy_proto"]
+
+    [services.ports.tls_options]
+      alpn = ["http/1.1"]
+
+    [services.ports.proxy_proto_options]
+      version = "v2"
+
+  # Ordinary HTTP probes lack the required PROXY header.
+  [[services.tcp_checks]]
+    grace_period = "5s"
+    interval = "30s"
+    timeout = "2s"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "256mb"
