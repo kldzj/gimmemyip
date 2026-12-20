@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { mock, test } from 'node:test';
 import { ProtocolError } from '@kldzj/proxy-protocol';
-import { createService } from '../server.js';
+import { clientKey, createLimiter, createService } from '../server.js';
 import { exchange, rawRequest, request } from './http.js';
 
 /** @import { Visitor } from '../server.js' */
@@ -266,4 +269,347 @@ test('bad configuration fails at startup', () => {
   for (const domain of ['', 'https://example.test', 'bad..test', 'bad"domain.test', 'evil.test/path']) {
     assert.throws(() => createService({ domain }), TypeError);
   }
+});
+
+/** A clock the tests move forward by hand. */
+function fakeClock(start = 1_000) {
+  const clock = { time: start, now: () => clock.time };
+  return clock;
+}
+
+/**
+ * Nothing but a 429's Retry-After ever tells a client about its limit.
+ * @param {Awaited<ReturnType<typeof request>>} res
+ */
+function noLimitHeaders(res) {
+  for (const name of Object.keys(res.headers)) assert.doesNotMatch(name, /ratelimit/i);
+  if (res.status !== 429) assert.equal(res.headers['retry-after'], undefined);
+  return res;
+}
+
+/**
+ * @param {import('node:http').Server} server
+ * @param {RequestOptions} [options]
+ */
+const limited = async (server, options) => noLimitHeaders(await request(server, options));
+
+/**
+ * @param {Awaited<ReturnType<typeof request>>} res
+ * @param {number} seconds
+ */
+function expectTooMany(res, seconds) {
+  assert.equal(res.status, 429);
+  assert.equal(res.headers['retry-after'], String(seconds));
+  assert.equal(res.headers['content-type'], 'text/plain; charset=utf-8');
+  assert.equal(res.headers['cache-control'], 'no-store');
+  assert.equal(res.headers['x-content-type-options'], 'nosniff');
+  const unit = seconds === 1 ? 'second' : 'seconds';
+  if (res.body.length) assert.equal(res.body.toString(), `Too many requests. Try again in ${seconds} ${unit}.\n`);
+  assert.equal(Number(res.headers['content-length']), Buffer.byteLength(`Too many requests. Try again in ${seconds} ${unit}.\n`));
+}
+
+test('a client over the limit gets 429 until its 60-second window ends', async () => {
+  const clock = fakeClock();
+  const service = createService({ rateLimit: '3', now: clock.now });
+  for (const path of ['/', '/json', '/ua']) assert.equal((await limited(service, { path })).status, 200);
+  const over = await limited(service, { path: '/port' });
+  expectTooMany(over, 60);
+  assert.equal(over.body.toString(), 'Too many requests. Try again in 60 seconds.\n');
+  for (const [elapsed, seconds] of [
+    [1, 60], [999, 60], [1_000, 59], [1_500, 59], [30_000, 30], [58_999, 2], [59_000, 1], [59_999.5, 1],
+  ]) {
+    clock.time = 1_000 + elapsed;
+    const res = await limited(service, { path: '/headers' });
+    expectTooMany(res, seconds);
+    if (seconds === 1) assert.equal(res.body.toString(), 'Too many requests. Try again in 1 second.\n');
+  }
+  // The rejected requests above counted but did not stretch the window.
+  clock.time = 61_000;
+  expectIP(await limited(service), '192.0.2.10');
+  clock.time = 61_000 + 59_999;
+  assert.equal((await limited(service)).status, 200);
+  assert.equal((await limited(service)).status, 200);
+  expectTooMany(await limited(service), 1);
+  service.close();
+});
+
+test('the limit counts IPv6 per /64 and IPv4 per address, including mapped IPv4', async () => {
+  const clock = fakeClock();
+  const service = createService({ rateLimit: '2', now: clock.now });
+  /** @param {string} peer */
+  const status = async peer => (await limited(service, { peer, path: '/ip' })).status;
+  assert.equal(await status('2001:db8:1:2::1'), 200);
+  assert.equal(await status('2001:0DB8:0001:0002:ffff:ffff:ffff:ffff'), 200);
+  assert.equal(await status('2001:db8:1:2:0:0:0:9'), 429);
+  assert.equal(await status('2001:db8:1:3::1'), 200);
+  assert.equal(await status('2001:db8:2:2::1'), 200);
+  assert.equal(await status('192.0.2.1'), 200);
+  assert.equal(await status('::ffff:192.0.2.1'), 200);
+  assert.equal(await status('::ffff:c000:201'), 429);
+  assert.equal(await status('192.0.2.2'), 200);
+  assert.equal(await status('192.0.2.1'), 429);
+  service.close();
+
+  for (const form of ['::ffff:203.0.113.8', '::ffff:cb00:7108', '0:0:0:0:0:ffff:cb00:7108',
+    '0000:0000:0000:0000:0000:FFFF:203.0.113.8', '::FFFF:CB00:7108']) {
+    assert.equal(clientKey(form), '203.0.113.8');
+  }
+  assert.equal(clientKey('2001:db8::1'), clientKey('2001:0db8:0:0:ffff::'));
+  assert.equal(clientKey('2001:db8:0:0:1:2:3.4.5.6'), clientKey('2001:db8::'));
+  assert.notEqual(clientKey('2001:db8::1'), clientKey('2001:db8:0:1::1'));
+  assert.notEqual(clientKey('::203.0.113.8'), '203.0.113.8');
+  assert.equal(clientKey('::'), clientKey('::1'));
+});
+
+test('in PROXY mode the PROXY source is counted, never the proxy or forwarding headers', async () => {
+  const clock = fakeClock();
+  const service = createService({ proxyFrom: '192.0.2.0/24, 2001:db8:1::1', rateLimit: '2', now: clock.now });
+  /**
+   * @param {string | Buffer} prefix
+   * @param {string} [peer]
+   */
+  const status = async (prefix, peer = '192.0.2.10') =>
+    (await limited(service, { prefix, peer, path: '/json', headers: spoofedHeaders })).status;
+  assert.equal(await status(v1), 200);
+  assert.equal(await status(v1, '2001:db8:1::1'), 200);
+  assert.equal(await status('PROXY TCP6 ::ffff:cb00:7108 ::1 54321 443\r\n', '192.0.2.77'), 429);
+  // Same trusted proxy, same forwarding headers, other visitors.
+  assert.equal(await status('PROXY TCP4 203.0.113.9 192.0.2.2 12345 443\r\n'), 200);
+  assert.equal(await status(v2IPv6), 200);
+  assert.equal(await status(v2('2121 0024 20010db8abcd0000ffff000000000009 20010db8000000000000000000000002 c00101bb')), 200);
+  assert.equal(await status(v2IPv6), 429);
+  service.close();
+});
+
+test('requests turned away before an address is known are never limited and never counted', async () => {
+  const clock = fakeClock();
+  const service = createService({ rateLimit: '2', now: clock.now });
+  const free = async () => {
+    for (let i = 0; i < 3; i++) {
+      for (const path of ['/healthz', '/style.css', '/app.js', '/ibm-plex-sans.woff2', '/day.png', '/icon.svg']) {
+        assert.equal((await limited(service, { path })).status, 200);
+        assert.equal((await limited(service, { path, method: 'HEAD' })).status, 200);
+      }
+      assert.equal((await limited(service, { path: '/missing' })).status, 404);
+      assert.equal((await limited(service, { method: 'POST', path: '/ip' })).status, 405);
+    }
+  };
+  await free();
+  assert.equal((await limited(service)).status, 200);
+  assert.equal((await limited(service)).status, 200);
+  expectTooMany(await limited(service), 60);
+  await free();
+  service.close();
+
+  const proxied = createService({ proxyFrom: '192.0.2.10', rateLimit: '2', now: clock.now });
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await limited(proxied, { prefix: 'PROXY UNKNOWN\r\n' })).status, 503);
+  }
+  /** @type {number[]} */
+  const statuses = [];
+  proxied.on('request', (_, response) => statuses.push(response.statusCode));
+  const get = 'GET /ip HTTP/1.1\r\nHost: ip.kldzj.dev\r\n';
+  const pooled = Buffer.from(v1 + get + 'Connection: keep-alive\r\n\r\n' + get + 'Connection: keep-alive\r\n\r\n' + get + 'Connection: close\r\n\r\n');
+  await exchange(proxied, '192.0.2.10', pooled);
+  assert.deepEqual(statuses, [200, 421, 421]);
+  // The reused-connection 421s used nothing up: one request left, then 429.
+  assert.equal((await limited(proxied, { prefix: v1 })).status, 200);
+  assert.equal((await limited(proxied, { prefix: v1 })).status, 429);
+  statuses.length = 0;
+  await exchange(proxied, '192.0.2.10', pooled);
+  assert.deepEqual(statuses, [429, 421, 421]);
+  proxied.close();
+});
+
+test('a wrong-family 421 and the /port 503 still count, then turn into 429', async () => {
+  const clock = fakeClock();
+  const service = createService({ rateLimit: '2', now: clock.now });
+  const wrong = { host: 'v6.ip.kldzj.dev', path: '/ip' };
+  assert.equal((await limited(service, wrong)).status, 421);
+  assert.equal((await limited(service, wrong)).status, 421);
+  expectTooMany(await limited(service, wrong), 60);
+  service.close();
+
+  const unknownPort = createService({ rateLimit: '2', now: clock.now });
+  const noPort = { path: '/port', remotePort: null };
+  assert.equal((await limited(unknownPort, noPort)).status, 503);
+  assert.equal((await limited(unknownPort, noPort)).status, 503);
+  expectTooMany(await limited(unknownPort, noPort), 60);
+  unknownPort.close();
+});
+
+test('HEAD counts, and its 429 has the same headers with no body', async () => {
+  const clock = fakeClock();
+  const service = createService({ rateLimit: '1', now: clock.now });
+  assert.equal((await limited(service, { method: 'HEAD', path: '/ip' })).status, 200);
+  const head = await limited(service, { method: 'HEAD', path: '/ip' });
+  const get = await limited(service, { path: '/ip' });
+  expectTooMany(head, 60);
+  expectTooMany(get, 60);
+  assert.equal(head.body.length, 0);
+  assert.ok(get.body.length > 0);
+  const { date: _a, ...headHeaders } = head.headers;
+  const { date: _b, ...getHeaders } = get.headers;
+  assert.deepEqual(headHeaders, getHeaders);
+  service.close();
+});
+
+test('a cross-origin 429 from /ip keeps the CORS headers and exposes Retry-After', async () => {
+  const clock = fakeClock();
+  const service = createService({ domain: 'ip.example.org', rateLimit: '1', now: clock.now });
+  const origin = 'https://v6.ip.example.org';
+  const first = await limited(service, { path: '/ip', headers: { origin } });
+  assert.equal(first.headers['access-control-allow-origin'], origin);
+  assert.equal(first.headers['access-control-expose-headers'], undefined);
+  for (const allowed of ['https://ip.example.org', 'https://v4.ip.example.org', origin]) {
+    const res = await limited(service, { path: '/ip', headers: { origin: allowed } });
+    expectTooMany(res, 60);
+    assert.equal(res.headers['access-control-allow-origin'], allowed);
+    assert.equal(res.headers.vary, 'Origin');
+    assert.equal(res.headers['access-control-expose-headers'], 'Retry-After');
+  }
+  /** @type {Record<string, string>[]} */
+  const others = [{ origin: 'https://attacker.test' }, { origin: 'http://ip.example.org' }, {}];
+  for (const headers of others) {
+    const res = await limited(service, { path: '/ip', headers });
+    expectTooMany(res, 60);
+    assert.equal(res.headers['access-control-allow-origin'], undefined);
+    assert.equal(res.headers.vary, 'Origin');
+    assert.equal(res.headers['access-control-expose-headers'], 'Retry-After');
+  }
+  const other = await limited(service, { path: '/json', headers: { origin } });
+  expectTooMany(other, 60);
+  assert.equal(other.headers['access-control-allow-origin'], undefined);
+  assert.equal(other.headers['access-control-expose-headers'], undefined);
+  service.close();
+});
+
+test('the limiter tracks at most 10,000 clients and drops the earliest window first', () => {
+  const clock = fakeClock();
+  const limiter = createLimiter(1, clock.now);
+  /** @param {number} i */
+  const ip = i => `10.${i >> 16}.${(i >> 8) & 255}.${i & 255}`;
+  for (let i = 0; i < 10_000; i++) {
+    clock.time += 1;
+    assert.equal(limiter.hit(ip(i)), 0);
+  }
+  assert.equal(limiter.size, 10_000);
+  assert.ok(limiter.hit(ip(0)) > 0);
+  clock.time += 1;
+  assert.equal(limiter.hit(ip(10_000)), 0);
+  assert.equal(limiter.size, 10_000);
+  // ip(0) had the earliest window, so it starts fresh; that in turn drops ip(1).
+  assert.equal(limiter.hit(ip(0)), 0);
+  assert.equal(limiter.size, 10_000);
+  assert.equal(limiter.hit(ip(1)), 0);
+  assert.ok(limiter.hit(ip(3)) > 0);
+  assert.equal(limiter.size, 10_000);
+  limiter.close();
+});
+
+test('a request at a window boundary reads the clock once, so it is counted where it is checked', () => {
+  const clock = fakeClock();
+  /** @type {number[]} Readings the clock returns before it goes back to clock.time. */
+  const readings = [];
+  const limiter = createLimiter(1, () => readings.shift() ?? clock.time);
+  assert.equal(limiter.hit('192.0.2.1'), 0);
+  // The window ends at 61,000. A second read of the clock during this hit would
+  // land on the end itself: the old window would survive its expiry check and
+  // then let the request through, counted into a window that is already over.
+  clock.time = 61_000;
+  readings.push(60_999.5);
+  assert.equal(limiter.hit('192.0.2.1'), 1);
+  assert.deepEqual(readings, []);
+  // At the end itself the window is over, and the client starts a new one.
+  assert.equal(limiter.hit('192.0.2.1'), 0);
+  assert.ok(limiter.hit('192.0.2.1') > 0);
+  limiter.close();
+});
+
+test('an expired counter is dropped by its timer without new traffic', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const clock = fakeClock();
+    const limiter = createLimiter(1, clock.now);
+    limiter.hit('192.0.2.1');
+    clock.time += 30_000;
+    mock.timers.tick(30_000);
+    limiter.hit('2001:db8::1');
+    limiter.hit('2001:db8::2');
+    assert.equal(limiter.size, 2);
+    clock.time += 29_999;
+    mock.timers.tick(29_999);
+    assert.equal(limiter.size, 2);
+    clock.time += 1;
+    mock.timers.tick(1);
+    assert.equal(limiter.size, 1);
+    clock.time += 30_000;
+    mock.timers.tick(30_000);
+    assert.equal(limiter.size, 0);
+    // The counter really is gone: the client starts a new window.
+    assert.equal(limiter.hit('2001:db8::3'), 0);
+    limiter.close();
+    clock.time += 60_000;
+    mock.timers.tick(60_000);
+    assert.equal(limiter.size, 1);
+    limiter.prune();
+    assert.equal(limiter.size, 0);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('the limiter timer is unref\'d and cleared when the server closes', async () => {
+  const set = mock.method(globalThis, 'setTimeout');
+  const clear = mock.method(globalThis, 'clearTimeout');
+  try {
+    const clock = fakeClock();
+    const service = createService({ rateLimit: '1', now: clock.now });
+    await limited(service);
+    const calls = set.mock.calls.filter(call => call.arguments[1] === 60_000);
+    assert.equal(calls.length, 1);
+    const timer = /** @type {NodeJS.Timeout} */ (calls[0].result);
+    assert.equal(timer.hasRef(), false);
+    service.close();
+    await once(service, 'close');
+    assert.ok(clear.mock.calls.some(call => call.arguments[0] === timer));
+  } finally {
+    set.mock.restore();
+    clear.mock.restore();
+  }
+});
+
+test('every invalid RATE_LIMIT fails at startup', async () => {
+  for (const rateLimit of ['', '0', '00', '-5', '1.5', '60/min', 'abc', ' 60', '60 ', '+5', '1e3', '0x10', '６０']) {
+    assert.throws(() => createService({ rateLimit }), { name: 'TypeError', message: /RATE_LIMIT/ });
+  }
+  for (const rateLimit of ['1', '060', '100000']) createService({ rateLimit }).close();
+
+  const server = fileURLToPath(new URL('../server.js', import.meta.url));
+  await Promise.all(['abc', ''].map(RATE_LIMIT => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [server], { env: { RATE_LIMIT, PORT: '1' }, timeout: 4_000 }, (error, stdout, stderr) => {
+      try {
+        assert.ok(error);
+        assert.notEqual(child.exitCode, 0);
+        assert.equal(child.signalCode, null, 'the server must exit on its own');
+        assert.match(stderr, /TypeError: RATE_LIMIT must be/);
+        assert.equal(stdout, '');
+        resolve(undefined);
+      } catch (failure) {
+        reject(failure);
+      }
+    });
+  })));
+});
+
+test('without RATE_LIMIT one client is never limited', async () => {
+  const clock = fakeClock();
+  const service = createService({ now: clock.now });
+  for (let i = 0; i < 200; i++) {
+    const res = await limited(service, { path: i % 2 ? '/ip' : '/json', method: i % 3 ? 'GET' : 'HEAD' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers['access-control-expose-headers'], undefined);
+  }
+  clock.time += 60_000 * 1000;
+  assert.equal((await limited(service)).status, 200);
 });

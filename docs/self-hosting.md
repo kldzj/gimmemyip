@@ -8,6 +8,11 @@
 | `PORT` | `8080` | HTTP listen port, from 1 to 65535. |
 | `IP_DOMAIN` | `ip.kldzj.dev` | Public hostname without a scheme, port, or path. Used for browser links, commands, and allowed origins. |
 | `PROXY_FROM` | Unset | Comma-separated IP addresses or CIDRs of trusted TCP proxies. Enables strict PROXY v1/v2. |
+| `RATE_LIMIT` | Unset | Requests per client per minute, as a whole number from 1 up. Unset means no limit. Any other value, empty included, stops startup. |
+
+### Rate limiting
+
+Counts are kept per process, so each instance (each Fly Machine, for example) counts on its own, and a restart resets them. The service counts requests to `/`, `/ip`, `/json`, `/port`, `/headers` and `/ua` by client address, with IPv6 counted per /64, in fixed 60-second windows. `/healthz` and the page's own files are not counted. Behind a reverse proxy that doesn't send PROXY protocol, every visitor shares the proxy's single counter, because the service never reads `X-Forwarded-For`. The limiter writes no logs and keeps an address only until its window ends.
 
 ### Node.js
 
@@ -60,6 +65,7 @@ The browser’s IP version selector uses three HTTPS origins. Each hostname serv
 | Empty or invalid `PROXY_FROM` | Startup fails |
 | Untrusted peer, missing header, or malformed header | Connection closes before HTTP |
 | Valid header without a usable TCP client, such as `LOCAL` or `UNKNOWN` | IP and diagnostic endpoints return HTTP 503 |
+| Client over `RATE_LIMIT` | HTTP 429 with `Retry-After` |
 | Health check in PROXY mode | Use a TCP connect probe or send a PROXY header before `GET /healthz` |
 
 ### HAProxy

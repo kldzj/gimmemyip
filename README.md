@@ -58,6 +58,8 @@ Set `IP_DOMAIN` to the public hostname. The service ignores HTTP forwarding head
 - **Direct TCP** uses the peer address and port by default.
 - **[PROXY protocol v1/v2](https://proxy-protocol.kldzj.dev/)** requires a header on every connection. Enable it by listing trusted proxy IPs or CIDRs in `PROXY_FROM`.
 
+Self-hosters can turn on a per-client request limit with `RATE_LIMIT`; see [Configuration](docs/self-hosting.md#configuration).
+
 [Configuration and deployment](docs/self-hosting.md) · [HAProxy example](docs/self-hosting.md#haproxy) · [Fly.io guide](docs/fly.md)
 
 ## Development

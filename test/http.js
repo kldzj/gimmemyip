@@ -9,8 +9,9 @@ import { Duplex } from 'node:stream';
  * @param {Server} server
  * @param {string} peer
  * @param {Buffer} bytes
+ * @param {number | null} [port] The peer's port, or null if the socket does not know it.
  */
-export async function exchange(server, peer, bytes) {
+export async function exchange(server, peer, bytes, port = 54321) {
   /** @type {Buffer[]} */
   const chunks = [];
   const socket = Object.assign(new Duplex({
@@ -19,7 +20,7 @@ export async function exchange(server, peer, bytes) {
       chunks.push(Buffer.from(chunk));
       done();
     },
-  }), { remoteAddress: peer, remotePort: 54321 });
+  }), { remoteAddress: peer, remotePort: port ?? undefined });
   const closed = once(socket, 'close');
   // The final request asks for Connection: close. Let Node finish writing all
   // responses before ending the client side, including any queued by pipelining.
@@ -38,6 +39,7 @@ export async function exchange(server, peer, bytes) {
  * @property {string} [method]
  * @property {string} [host]
  * @property {Record<string, string>} [headers]
+ * @property {number | null} [remotePort] Defaults to 54321; null for a socket without one.
  */
 
 /**
@@ -46,12 +48,12 @@ export async function exchange(server, peer, bytes) {
  * @param {RequestOptions} [options]
  */
 export function rawRequest(server, {
-  peer = '192.0.2.10', prefix = '', path = '/', method = 'GET', host = 'ip.kldzj.dev', headers = {},
+  peer = '192.0.2.10', prefix = '', path = '/', method = 'GET', host = 'ip.kldzj.dev', headers = {}, remotePort,
 } = {}) {
   const head = [`${method} ${path} HTTP/1.1`, `Host: ${host}`, 'Connection: close'];
   for (const [name, value] of Object.entries(headers)) head.push(`${name}: ${value}`);
   const bytes = Buffer.concat([Buffer.from(prefix), Buffer.from(head.join('\r\n') + '\r\n\r\n')]);
-  return exchange(server, peer, bytes);
+  return exchange(server, peer, bytes, remotePort);
 }
 
 /**

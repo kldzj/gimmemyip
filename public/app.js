@@ -72,6 +72,17 @@ function updateCommand() {
 $('.command-options').onchange = updateCommand;
 window.addEventListener('pageshow', updateCommand);
 
+/**
+ * Explain a rate-limited lookup. Retry-After is read only as whole seconds, 1 or more.
+ * @param {string | null} retryAfter
+ */
+function tooManyLookups(retryAfter) {
+  // Keep the digits as text, so a value of any length is shown exactly as sent.
+  const seconds = retryAfter !== null && /^\d+$/.test(retryAfter) ? retryAfter.replace(/^0+/, '') : '';
+  const wait = seconds ? `in ${seconds} ${seconds === '1' ? 'second' : 'seconds'}` : 'in a minute';
+  return `Too many lookups. Try again ${wait}. Still showing the last result.`;
+}
+
 /** @param {HTMLAnchorElement} choice */
 async function lookup(choice) {
   pending?.abort();
@@ -83,10 +94,13 @@ async function lookup(choice) {
   $('#lookup').textContent = label === 'Auto' ? 'Checking your IP…' : `Checking ${label}…`;
   $('#refresh').setAttribute('aria-busy', 'true');
   copyIP.disabled = true;
+  const failed = label === 'Auto' ? 'Couldn’t refresh your IP.' : `Couldn’t connect over ${label}.`;
+  let failure = `${failed} Still showing the last result. Check your connection and try again.`;
   try {
     const response = await fetch(endpoint, {
       signal: controller.signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
     });
+    if (response.status === 429) failure = tooManyLookups(response.headers.get('Retry-After'));
     if (!response.ok) throw new Error();
     const value = (await response.text()).trim();
     const version = ipVersion(value);
@@ -109,8 +123,7 @@ async function lookup(choice) {
     notify(`${version} address updated`);
   } catch {
     if (pending !== controller) return;
-    const message = label === 'Auto' ? 'Couldn’t refresh your IP.' : `Couldn’t connect over ${label}.`;
-    $('#lookup').textContent = `${message} Still showing the last result. Check your connection and try again.`;
+    $('#lookup').textContent = failure;
   } finally {
     clearTimeout(timer);
     if (pending === controller) {
